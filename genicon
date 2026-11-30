@@ -1,0 +1,17 @@
+try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    try:  # agar ikon tampil benar di taskbar Windows
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("battery.cell.analyzer")
+    except Exception:
+        pass
+    root = tk.Tk()
+    try:
+        root.iconbitmap(resource_path("icon.ico"))
+    except Exception:
+        pass
+    App(root)
+    root.mainloop()
