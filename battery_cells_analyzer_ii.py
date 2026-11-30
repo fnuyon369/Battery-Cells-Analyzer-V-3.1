@@ -4,21 +4,23 @@ Battery Cells Analyzer V3 - Developed by Triono
 Membaca file ageing battery pack (.CDS), memfilter kondisi UVP (SOC 0%) dan
 OVP (SOC 100%), lalu menampilkan diagram batang tegangan 23 cell.
 
-Tambahan versi II:
-  * Capacity Charge     : total semua step charge (satu blok) sebelum titik OVP
-  * Capacity Discharge  : total semua step discharge (satu blok) penuh yang
-                          mengikuti charge tersebut
-  * Temperature Charge / Discharge (Min-Max) dari sensor cell CTemp_1..3
-    pada step-step blok yang sama
-  * Ikut tersimpan di Ekspor CSV dan payload API
+Fitur:
+  * Filter UVP/OVP per Cycle (kolom CYCLE dari file), mode SOC atau tegangan cell
+  * Capacity Charge / Discharge dan Temperature (Min-Max) per blok step
+  * Filter header lengkap: pembacaan dimulai dari header/step yang memuat
+    VCELL_1..VCELL_23 (mode penuh: + STRING_VOLT, kapasitas, CTemp)
+  * Ekspor CSV dan kirim ke API (JSON)
 
-Revisi gabungan:
-  * Filter header lengkap: data baru dihitung mulai dari header yang memuat
-    VCELL_1..VCELL_23 (file teks: baris header; file SQLite: RecordSampDec_*
-    per step). Mode penuh juga mensyaratkan STRING_VOLT, kapasitas charge/
-    discharge, dan CTemp. Rekaman/step sebelum header lengkap dibuang.
-  * Total Voltage (tegangan total pack) saat UVP dan OVP -> baris TOTAL di
-    tabel cell, ikut ke Ekspor CSV dan payload API.
+Revisi III (perbaikan):
+  * TOTAL = jumlah tegangan 23 cell. VPACK (STRING_VOLT dari tester) ditampilkan
+    terpisah, lengkap dengan SELISIH dan STATUS verifikasi (toleransi bisa diubah).
+    Sebelumnya TOTAL diam-diam memakai Vpack sehingga angka UVP bisa salah saat
+    pack terputus proteksi.
+  * Pemetaan step -> header kini lewat RecordStep.RecordSamp (hash RecordSampDec_<HEX>),
+    bukan menebak dari nomor step.
+  * Pembacaan data SQLite memakai NumPy (jauh lebih cepat untuk file besar).
+  * File dibaca di thread terpisah, jendela tidak membeku saat membuka file besar.
+  * Ukuran jendela menyesuaikan layar; tabel punya scrollbar.
 
 Target: Windows, portable (dibuild menjadi satu file .exe dengan PyInstaller).
 """
@@ -37,16 +39,60 @@ from collections import Counter
 from datetime import datetime, timedelta
 from statistics import mean, median
 
+import numpy as np
+
 N_CELLS = 23
-APP_TITLE = "Battery Cells Analyzer V3- Developed by Triono"
+APP_TITLE = "Battery Cells Analyzer V3 - Developed by Triono"
 # Tema futuristik (gelap + neon)
 BG, PANEL, PANEL2, BORDER = "#0a0f1e", "#111a30", "#17223d", "#26365e"
 FG, MUTED, ACC = "#d8e6ff", "#7f92b8", "#00e5ff"
 COL_UVP = "#ff3b5c"   # MERAH  -> UVP / SOC 0%
 COL_OVP = "#2bff88"   # HIJAU  -> OVP / SOC 100%
 COL_TMP = "#ffb454"   # AMBER  -> suhu
+AMBER = "#ffb800"     # peringatan verifikasi Vpack
 REQUIRE_FULL_HEADER = True   # True: header harus memuat 23 cell + STRING_VOLT + kapasitas + CTemp
-CAP_MIN_AH = 0.001    # step dianggap charge/discharge jika kapasitasnya >= nilai ini
+CAP_MIN_AH = 0.001    # batas bawah mutlak kapasitas (Ah) agar step dianggap charge/discharge
+CAP_REL_MIN = 0.005   # ... dan minimal 0,5% dari kapasitas step terbesar di file (abaikan noise/istirahat)
+
+# Ikon aplikasi tertanam (cadangan bila icon.ico tidak ikut terbundel)
+ICON_PNG_B64 = (
+    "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"
+)
 
 
 # =====================================================================
@@ -84,6 +130,11 @@ def numfrac(fields, dc):
     if not fields:
         return 0.0
     return sum(1 for f in fields if not math.isnan(num(f, dc))) / len(fields)
+
+
+def valid_v(x):
+    """Tegangan pack yang masuk akal: angka hingga dan > 0."""
+    return x is not None and not math.isnan(x) and not math.isinf(x) and x > 0
 
 
 def detect_delim(sample):
@@ -258,10 +309,6 @@ def _filetime_str(ft):
         return "-"
 
 
-def _f(blob, b, o):
-    return struct.unpack_from("<f", blob, b + o)[0] if o is not None else float("nan")
-
-
 def sqlite_layout(fields, block):
     """Offset siap pakai dari satu header RecordSampDec_*.
     None bila VCELL_1..VCELL_23 tidak lengkap. 'full' = juga memuat STRING_VOLT,
@@ -273,7 +320,6 @@ def sqlite_layout(fields, block):
     g = lambda n: fields[n][0] if n in fields else None
     tmp = [fields["CTemp_%d" % i][0] for i in (1, 2, 3) if "CTemp_%d" % i in fields]
     lay = {"offs": offs, "prec": vc[0][3], "block": block,
-           "contig": offs == [offs[0] + 4 * i for i in range(N_CELLS)],
            "soc": g("SOC"), "cur": g("STRING_CURRENT"), "vol": g("STRING_VOLT"),
            "time": g("STRING_SYSTEM_TIME"), "cyc": g("CYCLE"),
            "chg": g("STRING_CHARGE_CAPCITY"), "dch": g("STRING_DISCHARGE_CAPCITY"),
@@ -285,9 +331,10 @@ def sqlite_layout(fields, block):
 
 def read_cds_sqlite(path):
     """Baca .CDS native (database SQLite dari tester baterai).
-    Tata letak kolom dibaca per step dari RecordSampDec_<n>; data dari RecordData_<n>.
+    Tata letak kolom dibaca per step dari RecordSampDec_<hash>; data dari RecordData_<n>.
+    Pemetaan step -> header: RecordStep.RecordSamp (angka 32-bit, hex = nama tabel).
     Setiap record = blockSize byte, nilai float32 little-endian
-    (kapasitas charge/discharge = double 8 byte).
+    (kapasitas charge/discharge = double 8 byte); dibaca vektor dengan NumPy.
     Filter header: step yang header-nya tidak lengkap dilewati, dan rekaman awal
     yang tegangan 23 cell-nya belum valid dibuang."""
     tmp = None
@@ -331,48 +378,75 @@ def read_cds_sqlite(path):
             usable, level = layouts, "cells"
         default = sorted(usable, key=lambda k: (len(k), k))[0]
 
+        # --- pemetaan step -> header lewat RecordStep.RecordSamp ---
+        step_key = {}
+        try:
+            for sid, rs in con.execute("select StepID, RecordSamp from RecordStep"):
+                step_key[int(sid)] = "%08X" % (int(rs) & 0xFFFFFFFF)
+        except (sqlite3.Error, TypeError, ValueError):
+            pass
+
+        def key_of(step):
+            k = step_key.get(step)
+            if k in n_found:
+                return k
+            if str(step) in n_found:          # penamaan per nomor step (cadangan)
+                return str(step)
+            return None
+
         recs = sorted((int(m.group(1)), t) for t in tables
                       for m in [re.fullmatch(r"RecordData_(\d+)", t)] if m)
         if not recs:
             raise ValueError("Tabel RecordData_* tidak ditemukan.")
 
-        # --- 2) baca data; step dengan header tidak lengkap dilewati ---
+        # --- 2) baca data (vektor); step dengan header tidak lengkap dilewati ---
         cells, soc, times, steps, cur, vol, cyc_raw = [], [], [], [], [], [], []
         chg_cap, dch_cap, ctemp, linenos = [], [], [], []
-        skipped_steps, nrec = [], 0
-        nan = float("nan")
+        skipped_steps, guessed, nrec = [], [], 0
         for step, t in recs:
-            key = str(step)
-            if key in n_found and key not in usable:
+            key = key_of(step)
+            if key is None:
+                lay = usable[default]
+                if len(n_found) > 1:
+                    guessed.append(step)      # beberapa header tapi pemetaan tidak ketemu
+            elif key not in usable:
                 skipped_steps.append(step)
                 continue
-            lay = usable.get(key, usable[default])
+            else:
+                lay = usable[key]
             block, offs, prec = lay["block"], lay["offs"], lay["prec"]
+            cidx = np.array([o + j for o in offs for j in range(4)])
             for blob, cnt in con.execute('select RecordDataBlock,Count from "%s" order by DataID' % t):
-                for k in range(len(blob) // block):
-                    b = k * block
-                    if lay["contig"]:
-                        vals = list(struct.unpack_from("<%df" % N_CELLS, blob, b + offs[0]))
-                    else:
-                        vals = [struct.unpack_from("<f", blob, b + o)[0] for o in offs]
-                    if any(math.isnan(v) or math.isinf(v) for v in vals):
-                        cells.append(None)
-                    else:
-                        cells.append([round(v, prec) for v in vals])
-                    soc.append(_f(blob, b, lay["soc"]))
-                    cur.append(_f(blob, b, lay["cur"]))
-                    vol.append(_f(blob, b, lay["vol"]))
-                    times.append(_filetime_str(struct.unpack_from("<Q", blob, b + lay["time"])[0])
-                                 if lay["time"] is not None else "-")
-                    steps.append(step)
-                    cyc_raw.append(_f(blob, b, lay["cyc"]) if lay["cyc"] is not None else 0.0)
-                    chg_cap.append(struct.unpack_from("<d", blob, b + lay["chg"])[0]
-                                   if lay["chg"] is not None else nan)
-                    dch_cap.append(struct.unpack_from("<d", blob, b + lay["dch"])[0]
-                                   if lay["dch"] is not None else nan)
-                    ctemp.append(tuple(struct.unpack_from("<f", blob, b + o)[0] for o in lay["tmp"]))
-                    nrec += 1
-                    linenos.append(nrec)
+                n = len(blob) // block
+                if n == 0:
+                    continue
+                a = np.frombuffer(blob, dtype=np.uint8, count=n * block).reshape(n, block)
+
+                def col(o, dt, size):
+                    return np.ascontiguousarray(a[:, o:o + size]).view(dt).reshape(n)
+                nanv = np.full(n, np.nan)
+                cv = np.ascontiguousarray(a[:, cidx]).view("<f4").reshape(n, N_CELLS).astype(np.float64)
+                good = np.isfinite(cv).all(axis=1).tolist()
+                rounded = np.round(cv, prec).tolist()
+                cells.extend(rounded[i] if good[i] else None for i in range(n))
+                soc.extend((col(lay["soc"], "<f4", 4) if lay["soc"] is not None else nanv).tolist())
+                cur.extend((col(lay["cur"], "<f4", 4) if lay["cur"] is not None else nanv).tolist())
+                vol.extend((col(lay["vol"], "<f4", 4) if lay["vol"] is not None else nanv).tolist())
+                cyc_raw.extend((col(lay["cyc"], "<f4", 4) if lay["cyc"] is not None else np.zeros(n)).tolist())
+                if lay["time"] is not None:
+                    times.extend(_filetime_str(int(v)) for v in col(lay["time"], "<u8", 8))
+                else:
+                    times.extend(["-"] * n)
+                chg_cap.extend((col(lay["chg"], "<f8", 8) if lay["chg"] is not None else nanv).tolist())
+                dch_cap.extend((col(lay["dch"], "<f8", 8) if lay["dch"] is not None else nanv).tolist())
+                if lay["tmp"]:
+                    tm = np.stack([col(o, "<f4", 4) for o in lay["tmp"]], axis=1)
+                    ctemp.extend(map(tuple, tm.tolist()))
+                else:
+                    ctemp.extend([()] * n)
+                steps.extend([step] * n)
+                linenos.extend(range(nrec + 1, nrec + n + 1))
+                nrec += n
         if not cells:
             raise ValueError("Tidak ada record data di dalam file.")
 
@@ -406,6 +480,7 @@ def read_cds_sqlite(path):
                 "ctemp": ctemp if any(l["tmp"] for l in usable.values()) else None,
                 "unit_mv": False, "source": "sqlite", "info": info,
                 "header_level": level, "skipped_steps": skipped_steps,
+                "guessed_steps": guessed,
                 "skipped_records": first, "header_line": None}
     finally:
         con.close()
@@ -491,19 +566,25 @@ def build_segments(ds):
     steps, chg, dch = ds.get("steps"), ds.get("chg_cap"), ds.get("dchg_cap")
     if not steps or chg is None or dch is None:
         return []
-    segs, s, n = [], 0, len(steps)
+    raw, s, n = [], 0, len(steps)
     for i in range(1, n + 1):
         if i == n or steps[i] != steps[s]:
             c = max(_fin(chg[j]) for j in range(s, i))
             d = max(_fin(dch[j]) for j in range(s, i))
-            if c >= CAP_MIN_AH and c >= d:
-                kind, cap = "CHG", c
-            elif d >= CAP_MIN_AH:
-                kind, cap = "DCHG", d
-            else:
-                kind, cap = "REST", 0.0
-            segs.append({"step": steps[s], "first": s, "last": i - 1, "kind": kind, "cap": cap})
+            raw.append((steps[s], s, i - 1, c, d))
             s = i
+    # ambang adaptif: step istirahat dengan kapasitas sangat kecil tidak dihitung charge/discharge
+    peak = max((max(c, d) for _, _, _, c, d in raw), default=0.0)
+    thr = max(CAP_MIN_AH, CAP_REL_MIN * peak)
+    segs = []
+    for step, first, last, c, d in raw:
+        if c >= thr and c >= d:
+            kind, cap = "CHG", c
+        elif d >= thr:
+            kind, cap = "DCHG", d
+        else:
+            kind, cap = "REST", 0.0
+        segs.append({"step": step, "first": first, "last": last, "kind": kind, "cap": cap})
     return segs
 
 
@@ -609,7 +690,6 @@ ALL_LABEL = "Semua cycle (rata-rata)"
 def run_gui():
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
-    import numpy as np
     import matplotlib
     matplotlib.use("TkAgg")
     from matplotlib.figure import Figure
@@ -726,8 +806,11 @@ def run_gui():
         def __init__(self, root):
             self.root = root
             root.title(APP_TITLE)
-            root.geometry("1420x1020")
-            root.minsize(1180, 800)
+            # ukuran jendela menyesuaikan layar
+            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            w, h = min(1420, sw - 40), min(1020, sh - 90)
+            root.geometry("%dx%d+%d+%d" % (w, h, max(0, (sw - w) // 2), max(0, (sh - h) // 2 - 20)))
+            root.minsize(min(1180, w), min(800, h))
             setup_style(root)
             self.cfg = load_cfg()
             self.ds = None
@@ -738,7 +821,8 @@ def run_gui():
             self.cycles = []
             self.ev_values = [ALL_LABEL]
             self.sel_cycle = None
-            self.tot_u, self.tot_o = None, None    # Total Voltage pack saat UVP / OVP
+            self.tot_u, self.tot_o = None, None    # TOTAL = jumlah 23 cell saat UVP / OVP
+            self.vp_u, self.vp_o = None, None      # VPACK = STRING_VOLT dari tester
             self.used_mode = "soc"
             self.lab_u, self.lab_o = "UVP", "OVP"
             self.mode_var = tk.StringVar(value="soc")
@@ -746,6 +830,7 @@ def run_gui():
             self.uvp_v = tk.DoubleVar(value=2.80)
             self.ovp_v = tk.DoubleVar(value=4.20)
             self.gap_var = tk.IntVar(value=5)
+            self.vtol_var = tk.DoubleVar(value=1.0)    # toleransi verifikasi Vpack (V)
             self.pick_var = tk.StringVar(value="Ekstrem (cell terendah/tertinggi)")
             self.event_var = tk.StringVar()
             self.split_var = tk.BooleanVar(value=False)
@@ -801,7 +886,8 @@ def run_gui():
 
             bar = ttk.Frame(self.root)
             bar.pack(fill="x", padx=12)
-            ttk.Button(bar, text="BUKA FILE .CDS", command=self.open_file).pack(side="left")
+            self.btn_open = ttk.Button(bar, text="BUKA FILE .CDS", command=self.open_file)
+            self.btn_open.pack(side="left")
             ttk.Button(bar, text="EKSPOR CSV", command=self.export_csv).pack(side="left", padx=6)
             ttk.Button(bar, text="KIRIM KE API", command=self.api_dialog).pack(side="left")
             self.file_lbl = ttk.Label(bar, text="Belum ada file dimuat.", style="Muted.TLabel")
@@ -830,6 +916,12 @@ def run_gui():
             ttk.Combobox(st, textvariable=self.pick_var, state="readonly", width=34,
                          values=list(PICKS)).grid(row=1, column=1, columnspan=4,
                                                   sticky="w", pady=(8, 0))
+            ttk.Label(st, text="Toleransi Vpack (V):").grid(row=1, column=5, columnspan=2,
+                                                            sticky="e", padx=(12, 2), pady=(8, 0))
+            vsp = ttk.Spinbox(st, from_=0, to=20, increment=0.1, width=6,
+                              textvariable=self.vtol_var, command=self.refresh)
+            vsp.grid(row=1, column=7, pady=(8, 0))
+            vsp.bind("<Return>", lambda e: self.refresh())
             ttk.Button(st, text="TERAPKAN", command=self.analyze).grid(
                 row=0, column=10, rowspan=2, padx=(18, 0))
 
@@ -856,7 +948,9 @@ def run_gui():
             self.k_uspr, self.v_uspr = self.card(kp, "UVP \u00B7 SPREAD", COL_UVP)
             self.k_omax, self.v_omax = self.card(kp, "OVP \u00B7 CELL TERTINGGI", COL_OVP)
             self.k_ospr, self.v_ospr = self.card(kp, "OVP \u00B7 SPREAD", COL_OVP)
-            for i, c in enumerate((self.k_cycle, self.k_umin, self.k_uspr, self.k_omax, self.k_ospr)):
+            self.k_vp, self.v_vp = self.card(kp, "VERIFIKASI VPACK", ACC)
+            for i, c in enumerate((self.k_cycle, self.k_umin, self.k_uspr,
+                                   self.k_omax, self.k_ospr, self.k_vp)):
                 kp.columnconfigure(i, weight=1, uniform="k")
                 c.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0))
 
@@ -886,7 +980,7 @@ def run_gui():
             except Exception:
                 pass
 
-            right = ttk.Frame(main, width=340)
+            right = ttk.Frame(main, width=360)
             right.pack(side="right", fill="y", padx=(10, 0))
             cols = ("cell", "uvp", "ovp", "delta")
             self.info_lbl = tk.Label(right, bg=BG, fg=MUTED, justify="left", anchor="w",
@@ -900,38 +994,73 @@ def run_gui():
             self.tree.tag_configure("lo", foreground=COL_UVP)
             self.tree.tag_configure("hi", foreground=COL_OVP)
             self.tree.tag_configure("total", foreground=ACC)
-            self.tree.pack(fill="both", expand=True)
+            self.tree.tag_configure("vp", foreground=FG)
+            self.tree.tag_configure("vok", foreground=ACC)
+            self.tree.tag_configure("vbad", foreground=AMBER)
+            tsb = ttk.Scrollbar(right, orient="vertical", command=self.tree.yview)
+            self.tree.configure(yscrollcommand=tsb.set)
+            self.tree.pack(side="left", fill="both", expand=True)
+            tsb.pack(side="left", fill="y")
 
             self.draw_empty()
 
-        # ---------------- file ----------------
+        # ---------------- file (dibaca di thread terpisah) ----------------
+        def busy(self, on, text=None):
+            try:
+                self.root.config(cursor="watch" if on else "")
+                self.btn_open.state(["disabled"] if on else ["!disabled"])
+            except Exception:
+                pass
+            if text:
+                self.status.config(text=text)
+
         def open_file(self):
             p = filedialog.askopenfilename(
                 title="Pilih file data ageing (.CDS)",
                 filetypes=[("CDS data", "*.cds *.CDS"), ("Semua file", "*.*")])
             if not p:
                 return
+            self.busy(True, "Membaca %s ..." % os.path.basename(p))
+
+            def work():
+                res, err = None, None
+                try:
+                    if is_sqlite(p):
+                        res = ("sqlite", read_cds_sqlite(p))
+                    else:
+                        res = ("text", parse_cds(p))
+                except Exception as e:
+                    err = e
+                self.root.after(0, lambda: self.on_loaded(p, res, err))
+            threading.Thread(target=work, daemon=True).start()
+
+        def on_loaded(self, p, res, err):
+            self.busy(False)
+            if err is not None:
+                self.status.config(text="Gagal membaca file.")
+                messagebox.showerror("Gagal membaca file", str(err))
+                return
             try:
-                if is_sqlite(p):
-                    self.ds = read_cds_sqlite(p)
-                    self.delim = "SQLite"
+                kind, data = res
+                if kind == "sqlite":
+                    ds, delim = data, "SQLite"
                 else:
-                    parsed = parse_cds(p)
-                    cell_idx, complete, soc_idx, time_idx = auto_detect(parsed["headers"])
+                    cell_idx, complete, soc_idx, time_idx = auto_detect(data["headers"])
                     if not complete:
-                        res = MapDialog(self.root, parsed["headers"], cell_idx, soc_idx).show()
-                        if not res:
+                        m = MapDialog(self.root, data["headers"], cell_idx, soc_idx).show()
+                        if not m:
+                            self.status.config(text="Pembacaan dibatalkan.")
                             return
-                        cell_idx, soc_idx = res
-                    self.ds = build_dataset(parsed, cell_idx, soc_idx, time_idx)
-                    self.delim = parsed["delim"]
-                self.segs = build_segments(self.ds)
+                        cell_idx, soc_idx = m
+                    ds, delim = build_dataset(data, cell_idx, soc_idx, time_idx), data["delim"]
+                segs = build_segments(ds)
             except Exception as e:
                 messagebox.showerror("Gagal membaca file", str(e))
                 return
+            self.ds, self.delim, self.segs = ds, delim, segs
             self.file_name = os.path.basename(p)
-            self.file_lbl.config(text="%s   (%d rekaman)" % (self.file_name, len(self.ds["cells"])))
-            self.mode_var.set("soc" if self.ds["soc"] is not None else "volt")
+            self.file_lbl.config(text="%s   (%d rekaman)" % (self.file_name, len(ds["cells"])))
+            self.mode_var.set("soc" if ds["soc"] is not None else "volt")
             self.analyze()
 
         def analyze(self):
@@ -967,6 +1096,8 @@ def run_gui():
             if sk_rec or sk_st:
                 note += "  [filter header: %d rekaman awal dibuang%s]" % (
                     sk_rec, ", step %s dilewati" % ",".join(map(str, sk_st)) if sk_st else "")
+            if ds.get("guessed_steps"):
+                note += "  [peringatan: header step %s ditebak]" % ",".join(map(str, ds["guessed_steps"]))
             if ds.get("source") == "sqlite":
                 if ds.get("header_level") == "full":
                     note += "  [header penuh: 23 cell + volt + kapasitas + suhu]"
@@ -1007,12 +1138,13 @@ def run_gui():
             lab = "rekaman" if ds.get("source") == "sqlite" else "baris"
             return "%s: %s #%d%s\n     SOC %s | %s" % (kind, lab, ds["linenos"][row], extra, sc, t)
 
-        def total_of(self, row):
-            """Total Voltage pack: STRING_VOLT bila valid, kalau tidak jumlah 23 cell."""
+        def row_totals(self, row):
+            """(jumlah 23 cell, Vpack valid atau None) pada satu rekaman."""
+            if row is None:
+                return None, None
             vp = self.ds.get("vpack")
-            if vp and not math.isnan(vp[row]) and not math.isinf(vp[row]) and vp[row] > 0:
-                return vp[row]
-            return sum(self.ds["cells"][row])
+            v = vp[row] if (vp and valid_v(vp[row])) else None
+            return sum(self.ds["cells"][row]), v
 
         def current(self):
             sel = self.event_var.get()
@@ -1023,23 +1155,43 @@ def run_gui():
                     return None
                 return [mean(cells[r][c] for r in rows) for c in range(N_CELLS)]
 
-            def avg_tot(rows):
-                return mean(self.total_of(r) for r in rows) if rows else None
+            def avg_tv(rows):
+                """Rata-rata (jumlah cell, Vpack) dari beberapa rekaman."""
+                if not rows:
+                    return None, None
+                tv = [self.row_totals(r) for r in rows]
+                vp = [v for _, v in tv if v is not None]
+                return mean(t for t, _ in tv), (mean(vp) if vp else None)
             if sel.startswith("Semua"):
                 self.sel_cycle = None
-                self.tot_u = avg_tot(list(self.uvp_ev.values()))
-                self.tot_o = avg_tot(list(self.ovp_ev.values()))
+                self.tot_u, self.vp_u = avg_tv(list(self.uvp_ev.values()))
+                self.tot_o, self.vp_o = avg_tv(list(self.ovp_ev.values()))
                 return (avg(list(self.uvp_ev.values())), avg(list(self.ovp_ev.values())), sel,
                         "Rata-rata dari %d cycle UVP dan %d cycle OVP" %
                         (len(self.uvp_ev), len(self.ovp_ev)))
             k = int(sel.split()[1])
             self.sel_cycle = k
             ur, orr = self.uvp_ev.get(k), self.ovp_ev.get(k)
-            self.tot_u = self.total_of(ur) if ur is not None else None
-            self.tot_o = self.total_of(orr) if orr is not None else None
+            self.tot_u, self.vp_u = self.row_totals(ur)
+            self.tot_o, self.vp_o = self.row_totals(orr)
             return (cells[ur] if ur is not None else None,
                     cells[orr] if orr is not None else None, sel,
                     self.ev_info("UVP", ur) + "\n" + self.ev_info("OVP", orr))
+
+        def verify(self):
+            """Bandingkan jumlah 23 cell (TOTAL) dengan Vpack pada rekaman yang sama."""
+            try:
+                tol = float(self.vtol_var.get())
+            except Exception:
+                tol = 1.0
+
+            def diff(t, v):
+                return (t - v) if (t is not None and v is not None) else None
+
+            def stat(x):
+                return None if x is None else ("OK" if abs(x) <= tol else "CEK")
+            du, do_ = diff(self.tot_u, self.vp_u), diff(self.tot_o, self.vp_o)
+            return {"tol": tol, "du": du, "do": do_, "su": stat(du), "so": stat(do_)}
 
         # ---------------- kapasitas & suhu ----------------
         def captemp_for(self, k):
@@ -1104,17 +1256,38 @@ def run_gui():
                 elif so and so["max_cell"] == c + 1:
                     tag = ("hi",)
                 self.tree.insert("", "end", values=(c + 1, a, b, d), tags=tag)
-            tu, to = self.tot_u, self.tot_o
-            a = "%.3f" % tu if tu is not None else "-"
-            b = "%.3f" % to if to is not None else "-"
-            d = "%.3f" % (to - tu) if (tu is not None and to is not None) else "-"
-            self.tree.insert("", "end", values=("TOTAL", a, b, d), tags=("total",))
+            f3 = lambda x: "%.3f" % x if x is not None else "-"
+            g3 = lambda x: "%+.3f" % x if x is not None else "-"
+            dd = lambda x, y: f3(y - x) if (x is not None and y is not None) else "-"
+            vf = self.verify()
+            bad = "CEK" in (vf["su"], vf["so"])
+            self.tree.insert("", "end", tags=("total",), values=(
+                "TOTAL", f3(self.tot_u), f3(self.tot_o), dd(self.tot_u, self.tot_o)))
+            self.tree.insert("", "end", tags=("vp",), values=(
+                "VPACK", f3(self.vp_u), f3(self.vp_o), dd(self.vp_u, self.vp_o)))
+            self.tree.insert("", "end", tags=("vp",), values=(
+                "SELISIH", g3(vf["du"]), g3(vf["do"]), "(TOTAL-VPACK)"))
+            self.tree.insert("", "end", tags=("vbad" if bad else "vok",), values=(
+                "STATUS", vf["su"] or "-", vf["so"] or "-", "\u00B1%.1f V" % vf["tol"]))
             self.v_cycle.config(text=label.replace("Semua cycle (rata-rata)", "RATA-RATA").upper())
             self.v_umin.config(text="C%d \u00B7 %.3f V" % (su["min_cell"], su["min_v"]) if su else "-")
             self.v_uspr.config(text="%.0f mV" % su["spread_mv"] if su else "-")
             self.v_omax.config(text="C%d \u00B7 %.3f V" % (so["max_cell"], so["max_v"]) if so else "-")
             self.v_ospr.config(text="%.0f mV" % so["spread_mv"] if so else "-")
-            self.info_lbl.config(text=info)
+            parts = []
+            if vf["su"]:
+                parts.append("UVP " + vf["su"])
+            if vf["so"]:
+                parts.append("OVP " + vf["so"])
+            self.v_vp.config(text=" \u00B7 ".join(parts) if parts else "-",
+                             fg=(AMBER if bad else (ACC if parts else MUTED)))
+            vinfo = ""
+            if parts:
+                vinfo = "\nVpack: selisih UVP %s V | OVP %s V (toleransi %.1f V)" % (
+                    g3(vf["du"]), g3(vf["do"]), vf["tol"])
+                if bad:
+                    vinfo += "\n  CEK: pack mungkin terputus proteksi / data tidak sinkron"
+            self.info_lbl.config(text=info + vinfo)
             self.update_captemp(label)
 
         def style_ax(self, ax):
@@ -1220,6 +1393,9 @@ def run_gui():
             def n3(v):
                 return "" if v is None else "%.3f" % v
 
+            def s3(v):
+                return "" if v is None else "%+.3f" % v
+
             def n1(v):
                 return "" if v is None else "%g" % round(v, 1)
             with open(p, "w", encoding="utf-8-sig", newline="") as f:
@@ -1245,16 +1421,20 @@ def run_gui():
                         b = "%.4f" % o[c] if o else ""
                         d = "%.4f" % (o[c] - u[c]) if (u and o) else ""
                         f.write("%d,%d,%s,%s,%s,%s\n" % (cy, c + 1, a, b, d, tail))
-                    tu = self.total_of(ur) if ur is not None else None
-                    to = self.total_of(orr) if orr is not None else None
-                    a = "%.3f" % tu if tu is not None else ""
-                    b = "%.3f" % to if to is not None else ""
-                    d = "%.3f" % (to - tu) if (tu is not None and to is not None) else ""
-                    f.write("%d,TOTAL,%s,%s,%s,%s\n" % (cy, a, b, d, tail))
+                    tu, vu = self.row_totals(ur)
+                    to, vo = self.row_totals(orr)
+                    dl = lambda x, y: n3(y - x) if (x is not None and y is not None) else ""
+                    f.write("%d,TOTAL,%s,%s,%s,%s\n" % (cy, n3(tu), n3(to), dl(tu, to), tail))
+                    f.write("%d,VPACK,%s,%s,%s,%s\n" % (cy, n3(vu), n3(vo), dl(vu, vo), tail))
+                    f.write("%d,SELISIH,%s,%s,,%s\n" % (
+                        cy, s3(tu - vu) if (tu is not None and vu is not None) else "",
+                        s3(to - vo) if (to is not None and vo is not None) else "", tail))
             messagebox.showinfo("Ekspor", "Semua cycle tersimpan:\n" + p)
 
         def build_payload(self):
             u, o, label, _ = self.current()
+            vf = self.verify()
+            r4 = lambda x, n=3: round(x, n) if x is not None else None
             ct = self.captemp_for(self.sel_cycle)
             ct_payload = None
             if ct:
@@ -1279,8 +1459,12 @@ def run_gui():
                           for c in range(N_CELLS)],
                 "uvp_summary": summarize(u) if u else None,
                 "ovp_summary": summarize(o) if o else None,
-                "total_voltage_uvp": round(self.tot_u, 3) if self.tot_u is not None else None,
-                "total_voltage_ovp": round(self.tot_o, 3) if self.tot_o is not None else None,
+                # TOTAL = jumlah 23 cell; VPACK = STRING_VOLT dari tester
+                "total_voltage_uvp": r4(self.tot_u), "total_voltage_ovp": r4(self.tot_o),
+                "vpack_uvp": r4(self.vp_u), "vpack_ovp": r4(self.vp_o),
+                "vpack_check": {"tolerance_v": vf["tol"],
+                                "diff_uvp": r4(vf["du"]), "diff_ovp": r4(vf["do"]),
+                                "status_uvp": vf["su"], "status_ovp": vf["so"]},
                 "capacity_temperature": ct_payload,
             }
 
@@ -1336,19 +1520,22 @@ def run_gui():
         pass
     try:  # agar ikon tampil benar di taskbar Windows
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("battery.cell.viewer")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("battery.cell.analyzer")
     except Exception:
         pass
     root = tk.Tk()
     try:
         root.iconbitmap(resource_path("icon.ico"))
     except Exception:
-        pass
+        try:   # cadangan: ikon tertanam di dalam kode
+            _img = tk.PhotoImage(data=ICON_PNG_B64)
+            root.iconphoto(True, _img)
+            root._icon_ref = _img
+        except Exception:
+            pass
     App(root)
     root.mainloop()
 
 
 if __name__ == "__main__":
     run_gui()
-
-    
