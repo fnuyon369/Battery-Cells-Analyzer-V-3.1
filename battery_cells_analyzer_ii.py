@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Battery Cells Analyzer V3 - Developed by Triono
+Battery Cells Analyzer V3 - Developed by Triono 2026
 Membaca file ageing battery pack (.CDS), memfilter kondisi UVP (SOC 0%) dan
 OVP (SOC 100%), lalu menampilkan diagram batang tegangan 23 cell.
 
